@@ -18,43 +18,45 @@
 #
 # FRAMEWORK
 # ---------
-#   Detection/non-detection data y[site, occasion] are modelled with
-#   occupancy (psi) and detection (p) components. Both components can depend
-#   on covariates:
+#   Detection/non-detection data y[site, occasion] modelled with occupancy
+#   (psi) and detection (p) components. Both components can depend on
+#   covariates:
 #     - site covariates:      dbh, tree_rich, tree_abu, brom_abu
 #     - detection covariates: ah (absolute humidity), lux (lunar illuminance),
 #                             and, when not collinear, temp and moon phase
 #
-# ANALYSIS STEPS
-# --------------
-#   1. Data preparation and collinearity filtering (|r| > 0.7)
-#   2. Model selection by AIC over all additive combinations
-#   3. Goodness-of-fit (parametric bootstrap) for all top-ranked models
-#   4. Interpretability decision after GOF (c-hat < 3 and p > 0.05)
-#   5. Relative importance (sum of Akaike weights across all candidate models)
-#   6. Response curves (occupancy and detection)
-#   7. Figures (PNG, SVG, PDF) and tables (Excel, CSV)
-#
 # INPUT
 # -----
-#   data/especies_modelos_RM.xlsx
+#   data/especies_modelos_RM.xlsx (or .csv)
 #
 #   Required columns:
-#     especie        species identifier (one of: cruentus, caryophyllaceus,
-#                    diastema, zeteki)
-#     oc1..ocN       0/1 detection history (one column per occasion)
-#     dap or dbh     tree diameter at breast height (cm); "dap" is renamed
-#                    to "dbh" in memory for publication nomenclature
+#     especie        species identifier (cruentus, caryophyllaceus,
+#                    diastema, zeteki, or any other code present)
+#     sitio or site  site identifier (matches the lunar output if merge needed)
+#     oc1..ocN       0/1 detection history (one column per survey)
+#     dap or dbh     tree diameter at breast height (cm); dap renamed to dbh
+#                    in memory only
 #     tree_rich      tree species richness
 #     tree_abu       tree abundance
 #     brom_abu       bromeliad abundance
-#     temp1..tempN   air temperature at each occasion (deg C)
-#     hum1..humN     relative humidity at each occasion (%)
-#     lux1..luxN     lunar illuminance at each occasion (from script 01)
-#     phase1..phaseN lunar phase at each occasion (from script 01)
+#     temp1..tempN   air temperature (deg C)
+#     hum1..humN     relative humidity (%)
+#     lux1..luxN     lunar illuminance (optional; merged if absent)
+#     phase1..phaseN lunar phase (optional; merged if absent)
 #
-#   If absolute humidity columns (ah1..ahN) are absent, they are computed
-#   from temp and hum using Buck (1981).
+#   Absolute humidity (ah1..ahN) is computed from temp and hum (Buck 1981)
+#   if absent.
+#
+#   DATA QUALITY CHECKS (see block 6c):
+#     - Detection-history values must be 0, 1 or NA. Values > 1 stop the
+#       script with an explanatory message; these are usually copy-paste
+#       errors (e.g. site numbers pasted into oc1).
+#     - Detection covariates must not contain NA where the corresponding
+#       detection-history cell is non-NA. NA in these cells stops the script
+#       with a list of the offending cells.
+#     - Number of lux/phase columns must match the number of oc columns.
+#     - Site identifiers must match between the main data and the lunar
+#       output (if a merge is needed).
 #
 # OUTPUT
 # ------
@@ -62,17 +64,18 @@
 #     figures/
 #       Figure2_occupancy_detection.{png,svg,pdf}
 #       Figure3_relative_importance.{png,svg,pdf}
-#       (plus one file per panel, if needed for layout)
+#       plus one file per panel
 #     tables/
 #       occupancy_results.xlsx   (all tables in one workbook)
 #       Table1_Top_Models.csv
 #       Relative_Importance.csv
 #       Curve_Data.csv
-#     gof_cache.rds              (so parboot is not re-run unnecessarily)
+#     gof_cache.rds
 #
 # HOW TO RUN
 # ----------
 #   From the repository root:
+#     Rscript 01_calculate_lunar_variables.R
 #     Rscript 02_occupancy_analysis.R
 #
 # =============================================================================
@@ -81,25 +84,27 @@
 # 0. GLOBAL OPTIONS
 # -----------------------------------------------------------------------------
 options(stringsAsFactors = FALSE)
-set.seed(123)   # reproducible parboot draws
+set.seed(123)
 
 # -----------------------------------------------------------------------------
 # USER CONFIGURATION
 # -----------------------------------------------------------------------------
-# Paths are relative to the repository root.
 input_file    <- file.path("data", "especies_modelos_RM.xlsx")
 output_dir    <- file.path("output", "occupancy_analysis")
 
 # Bootstrap settings. Set nsim_gof = 50 for a fast test run, 500 for
-# publication. run_gof = FALSE skips parboot and reuses the cache if present.
+# publication. run_gof = FALSE reuses the cache.
 nsim_gof      <- 500
 run_gof       <- TRUE
 use_gof_cache <- TRUE
 
-# Collinearity threshold: covariates with |r| > cor_threshold are considered
-# collinear. When collinear, the simpler covariate is dropped (temp or phase)
-# in favour of the more integrated one (ah or lux).
+# Collinearity threshold: |r| > cor_threshold drops the simpler covariate
+# (temp or phase) in favour of the more integrated one (ah or lux).
 cor_threshold <- 0.7
+
+# Set to TRUE to downgrade the data-quality stops to warnings (use with
+# caution: this allows running with corrupt or incomplete data).
+allow_dirty_data <- FALSE
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
@@ -123,9 +128,6 @@ dir.create(tab_dir, showWarnings = FALSE, recursive = TRUE)
 # -----------------------------------------------------------------------------
 # 3. DEFAULT LABELS, ORDER AND COLOURS
 # -----------------------------------------------------------------------------
-# Species order used for figures and tables. The Okabe-Ito palette is used
-# because it is colour-blind-safe across deuteranopia, protanopia and
-# tritanopia.
 species_order_default <- c("cruentus", "caryophyllaceus", "diastema", "zeteki")
 species_labels_default <- c(
   cruentus        = "Pristimantis cruentus",
@@ -155,41 +157,13 @@ var_order_default <- c("ah", "lux", "dbh", "tree_abu", "brom_abu", "tree_rich")
 # 4. HELPER FUNCTIONS
 # -----------------------------------------------------------------------------
 
-# -----------------------------------------------------------------------------
-# FUNCTION: calculate absolute humidity from temperature and relative humidity
-#
-# Uses the Buck (1981) saturation vapour pressure equation. Returns absolute
-# humidity in g/m^3, which is independent of temperature and therefore a more
-# direct measure of atmospheric moisture availability than relative humidity.
-#
-# Parameters:
-#   temp_c      numeric  air temperature in degrees Celsius
-#   rh_percent  numeric  relative humidity in percent
-#
-# Returns:
-#   numeric  absolute humidity in g/m^3
-# -----------------------------------------------------------------------------
 calc_ah <- function(temp_c, rh_percent) {
-  temp_k  <- temp_c + 273.15
-  es_hpa  <- 6.112 * exp((17.67 * temp_c) / (temp_c + 243.5))
-  ea_hpa  <- (rh_percent / 100) * es_hpa
+  temp_k <- temp_c + 273.15
+  es_hpa <- 6.112 * exp((17.67 * temp_c) / (temp_c + 243.5))
+  ea_hpa <- (rh_percent / 100) * es_hpa
   (216.7 * ea_hpa) / temp_k
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: find repeated columns by prefix (e.g. oc1..ocN, lux1..luxN)
-#
-# Returns the matching column names ordered by their numeric suffix, so that
-# columns are aligned by occasion even if the source file stores them out of
-# order.
-#
-# Parameters:
-#   prefix  character  column prefix (e.g. "oc", "lux")
-#   data    data.frame input data frame
-#
-# Returns:
-#   character vector of column names, ordered by suffix
-# -----------------------------------------------------------------------------
 find_cols <- function(prefix, data) {
   pat  <- paste0("^", prefix, "[0-9]+$")
   cols <- grep(pat, names(data), value = TRUE)
@@ -200,19 +174,6 @@ find_cols <- function(prefix, data) {
   cols
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: convert a set of columns to a numeric matrix
-#
-# Handles comma decimal separators (common in Spanish-locale spreadsheets)
-# and ensures the result is always a matrix, even for a single column.
-#
-# Parameters:
-#   data  data.frame  source data frame
-#   cols  character   column names to convert
-#
-# Returns:
-#   numeric matrix with one column per covariate
-# -----------------------------------------------------------------------------
 get_mat <- function(data, cols) {
   if (length(cols) == 0) return(NULL)
   m <- as.matrix(data[, cols, drop = FALSE])
@@ -221,15 +182,6 @@ get_mat <- function(data, cols) {
   m
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: read input file (xlsx or csv)
-#
-# Parameters:
-#   path  character  path to the input file
-#
-# Returns:
-#   data.frame
-# -----------------------------------------------------------------------------
 read_input <- function(path) {
   ext <- tolower(tools::file_ext(path))
   if (ext %in% c("xlsx", "xls")) {
@@ -241,18 +193,6 @@ read_input <- function(path) {
   }
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: build all additive model formulas for a set of covariates
-#
-# Returns "~1" plus every additive combination of the covariates. This is the
-# candidate set over which AIC selection is performed.
-#
-# Parameters:
-#   vars  character  covariate names
-#
-# Returns:
-#   character vector of formulas
-# -----------------------------------------------------------------------------
 make_forms <- function(vars) {
   forms <- "~1"
   if (length(vars) > 0) {
@@ -264,44 +204,20 @@ make_forms <- function(vars) {
   unique(forms)
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: fit all candidate occupancy models and rank by AIC
-#
-# For each combination of detection and occupancy formulas, fit an occu()
-# model. Models that fail to converge are skipped. Results are ranked by AIC,
-# with delta AIC, Akaike weights and cumulative weight.
-#
-# Parameters:
-#   umf       unmarkedFrameOccu  data frame for occupancy modeling
-#   det_vars  character          detection covariate names
-#   occ_vars  character          occupancy covariate names
-#
-# Returns:
-#   list with:
-#     results  data.frame of ranked models (formula, k, AIC, delta_AIC,
-#              weight, CumW)
-#     models   named list of fitted unmarkedFit objects
-# -----------------------------------------------------------------------------
 fit_models <- function(umf, det_vars, occ_vars) {
   det_forms <- make_forms(det_vars)
   occ_forms <- make_forms(occ_vars)
 
-  results    <- list()
-  aic_values <- c()
-  formulas   <- c()
-  k_values   <- c()
-
-  for (det in det_forms) {
-    for (occ in occ_forms) {
-      f <- paste(det, occ)
-      mod <- tryCatch(occu(as.formula(f), data = umf),
-                      error = function(e) NULL)
-      if (!is.null(mod)) {
-        results[[f]]   <- mod
-        aic_values     <- c(aic_values, mod@AIC)
-        formulas       <- c(formulas, f)
-        k_values       <- c(k_values, length(coef(mod)))
-      }
+  results <- list(); aic_values <- c(); formulas <- c(); k_values <- c()
+  for (det in det_forms) for (occ in occ_forms) {
+    f <- paste(det, occ)
+    mod <- tryCatch(occu(as.formula(f), data = umf),
+                    error = function(e) NULL)
+    if (!is.null(mod)) {
+      results[[f]]   <- mod
+      aic_values     <- c(aic_values, mod@AIC)
+      formulas       <- c(formulas, f)
+      k_values       <- c(k_values, length(coef(mod)))
     }
   }
   if (length(aic_values) == 0) return(NULL)
@@ -319,23 +235,6 @@ fit_models <- function(umf, det_vars, occ_vars) {
   list(results = res, models = results)
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: parametric bootstrap goodness-of-fit
-#
-# Compares the observed Pearson chi-square statistic to the distribution
-# expected under the fitted model (500 simulations). A model is considered
-# to have adequate fit when the bootstrap p-value exceeds 0.05 (i.e. observed
-# dispersion does not exceed that expected under the model) and the
-# overdispersion factor c-hat is below 3 (Burnham & Anderson 2002).
-#
-# Parameters:
-#   model  unmarkedFit  fitted occupancy model
-#   umf    unmarkedFrameOccu  data frame used to fit the model
-#   nsim   integer      number of bootstrap simulations
-#
-# Returns:
-#   list with obs_chisq, c_hat and p_value
-# -----------------------------------------------------------------------------
 gof_parboot <- function(model, umf, nsim) {
   fitstats <- function(fm) {
     observed <- fm@data@y
@@ -350,18 +249,6 @@ gof_parboot <- function(model, umf, nsim) {
   list(obs_chisq = obs_chisq, c_hat = c_hat, p_value = p_value)
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: split a formula string into detection and occupancy components
-#
-# unmarked formulas are written as "~det ~occ". This helper splits the string
-# and returns each component separately.
-#
-# Parameters:
-#   f  character  formula string
-#
-# Returns:
-#   list with det and occ character strings (or "1" if empty)
-# -----------------------------------------------------------------------------
 parse_formula_parts <- function(f) {
   parts <- strsplit(f, "~")[[1]]
   parts <- trimws(parts[parts != ""])
@@ -370,18 +257,6 @@ parse_formula_parts <- function(f) {
   list(det = det, occ = occ)
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: format a formula for display (e.g. "psi(dbh), p(ah + lux)")
-#
-# Used in tables and figure captions. Uses Unicode psi (psi) and a dot for
-# the null component.
-#
-# Parameters:
-#   f  character  formula string
-#
-# Returns:
-#   character  formatted formula string
-# -----------------------------------------------------------------------------
 parse_formula_nice <- function(f) {
   p <- parse_formula_parts(f)
   norm <- function(x) {
@@ -392,40 +267,8 @@ parse_formula_nice <- function(f) {
   paste0("psi(", norm(p$occ), "), p(", norm(p$det), ")")
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: test whether a formula string contains a given covariate
-#
-# Uses word boundaries to avoid matching e.g. "ah" inside "phase".
-#
-# Parameters:
-#   f    character  formula string
-#   cov  character  covariate name
-#
-# Returns:
-#   logical
-# -----------------------------------------------------------------------------
-formula_has_cov <- function(f, cov) {
-  grepl(paste0("\\b", cov, "\\b"), f)
-}
+formula_has_cov <- function(f, cov) grepl(paste0("\\b", cov, "\\b"), f)
 
-# -----------------------------------------------------------------------------
-# FUNCTION: relative importance of each covariate
-#
-# Computes, for each covariate, the sum of Akaike weights of all candidate
-# models that contain it. This is the standard definition of relative
-# importance in an information-theoretic framework (Burnham & Anderson 2002)
-# and the metric used in previous analyses in this system (e.g.
-# Barrantes-Madrigal et al. 2022). Values are also returned normalised and
-# scaled to the maximum within species for plotting.
-#
-# Parameters:
-#   sel       list       output from fit_models()
-#   det_vars  character  detection covariate names
-#   occ_vars  character  occupancy covariate names
-#
-# Returns:
-#   data.frame with covariate, importance, importance_norm, importance_scaled
-# -----------------------------------------------------------------------------
 calc_importance <- function(sel, det_vars, occ_vars) {
   res  <- sel$results
   covs <- c(det_vars, occ_vars)
@@ -443,28 +286,6 @@ calc_importance <- function(sel, det_vars, occ_vars) {
   df %>% arrange(desc(importance))
 }
 
-# -----------------------------------------------------------------------------
-# FUNCTION: predict a response curve from a fitted model
-#
-# Holds all other covariates in the model at their mean (0 on the scaled
-# scale) while varying the focal covariate over its observed range, and
-# returns predictions on the back-transformed scale.
-#
-# Parameters:
-#   sp              character  species code (e.g. "cruentus")
-#   cov             character  focal covariate name
-#   model           unmarkedFit  fitted occupancy model
-#   row             data.frame  row of the model selection table
-#   rank_top        integer  rank of this model in the top set
-#   umf             unmarkedFrameOccu  data frame used for fitting
-#   stats           list  mean and SD of each covariate (for back-transform)
-#   response_type   character  "det" or "occ"
-#   x_original      numeric  values of the focal covariate on original scale
-#   interpretable   logical  whether the species passed GOF
-#
-# Returns:
-#   data.frame with x, predicted, SE, lower, upper and metadata
-# -----------------------------------------------------------------------------
 predict_curve <- function(sp, cov, model, row, rank_top, umf, stats,
                           response_type, x_original, interpretable) {
   f     <- row$formula
@@ -474,9 +295,7 @@ predict_curve <- function(sp, cov, model, row, rank_top, umf, stats,
   present   <- potential[vapply(potential,
                                 function(v) formula_has_cov(comp, v),
                                 logical(1))]
-
-  mu  <- stats[[cov]]["mean"]
-  sdv <- stats[[cov]]["sd"]
+  mu  <- stats[[cov]]["mean"]; sdv <- stats[[cov]]["sd"]
   x_scaled <- (x_original - mu) / sdv
 
   newdata <- as.data.frame(
@@ -516,8 +335,6 @@ predict_curve <- function(sp, cov, model, row, rank_top, umf, stats,
 # -----------------------------------------------------------------------------
 # 5. PLOT HELPERS
 # -----------------------------------------------------------------------------
-
-# Single-species response curve, one covariate at a time
 plot_curve_single <- function(df, title, xlab, ylab, color) {
   ggplot(df, aes(x = x_original, y = predicted)) +
     geom_ribbon(aes(ymin = lower, ymax = upper),
@@ -529,7 +346,6 @@ plot_curve_single <- function(df, title, xlab, ylab, color) {
     theme(plot.title = element_text(face = "bold"))
 }
 
-# Multi-species detection curve, overlaid on one panel
 plot_detection_overlay <- function(df, title, xlab, ylab,
                                    species_order, species_labels,
                                    species_colors) {
@@ -537,8 +353,7 @@ plot_detection_overlay <- function(df, title, xlab, ylab,
   df <- df %>%
     mutate(species_label = factor(species_labels[species_code],
                                   levels = species_labels[sp_present]))
-  cols <- setNames(species_colors[sp_present],
-                   species_labels[sp_present])
+  cols <- setNames(species_colors[sp_present], species_labels[sp_present])
   ggplot(df, aes(x = x_original, y = predicted,
                  colour = species_label, fill = species_label)) +
     geom_ribbon(aes(ymin = lower, ymax = upper),
@@ -554,7 +369,6 @@ plot_detection_overlay <- function(df, title, xlab, ylab,
           legend.text = element_text(face = "italic"))
 }
 
-# Relative importance, faceted by species
 plot_importance_grouped <- function(imp_df, species_plot, var_order,
                                     species_labels, species_colors) {
   df <- imp_df %>%
@@ -583,7 +397,6 @@ plot_importance_grouped <- function(imp_df, species_plot, var_order,
           panel.grid.minor = element_blank())
 }
 
-# Save a ggplot as PNG, SVG and PDF in the figures folder
 save_plot <- function(p, basename, width, height, fig_dir) {
   if (is.null(p)) return(invisible(NULL))
   try(ggsave(file.path(fig_dir, paste0(basename, ".png")), p,
@@ -591,8 +404,7 @@ save_plot <- function(p, basename, width, height, fig_dir) {
       silent = TRUE)
   try(ggsave(file.path(fig_dir, paste0(basename, ".svg")), p,
              width = width, height = height,
-             device = svglite::svglite, bg = "white"),
-      silent = TRUE)
+             device = svglite::svglite, bg = "white"), silent = TRUE)
   try({
     dev <- if (capabilities("cairo")) grDevices::cairo_pdf else "pdf"
     ggsave(file.path(fig_dir, paste0(basename, ".pdf")), p,
@@ -605,60 +417,164 @@ save_plot <- function(p, basename, width, height, fig_dir) {
 # -----------------------------------------------------------------------------
 data <- read_input(input_file)
 
-# Publication nomenclature: rename "dap" to "dbh" in memory only. The source
-# file is not modified, so other analyses that use "dap" continue to work.
 if ("dap" %in% names(data) && !"dbh" %in% names(data)) {
   data <- rename(data, dbh = dap)
 }
 
-# Identify the species column robustly
 species_col <- intersect(c("especie", "species", "Species"), names(data))[1]
-if (is.na(species_col)) {
-  stop("Species column not found (expected 'especie' or 'species').")
-}
+if (is.na(species_col)) stop("Species column not found.")
 data[[species_col]] <- as.character(data[[species_col]])
 
-# Site covariates
 occ_covs_all <- intersect(c("dbh", "tree_rich", "tree_abu", "brom_abu"),
                           names(data))
 if (length(occ_covs_all) == 0) stop("No site covariates found.")
 
-# Detection covariates
+# -----------------------------------------------------------------------------
+# 6b. AUTO-MERGE LUNAR COVARIATES
+# -----------------------------------------------------------------------------
+lunar_source <- input_file
+
+has_lux   <- length(find_cols("lux",   data)) > 0
+has_phase <- length(find_cols("phase", data)) > 0
+
+if (!(has_lux && has_phase)) {
+  lunar_csv  <- file.path("output", "lunar_variables", "lunar_wide.csv")
+  lunar_xlsx <- file.path("output", "lunar_variables",
+                          "lunar_variables_for_models.xlsx")
+
+  if (file.exists(lunar_csv)) {
+    message("Lunar covariates absent from ", input_file,
+            "; merging from ", lunar_csv)
+    lunar_tbl <- readr::read_csv(lunar_csv, show_col_types = FALSE)
+    lunar_source <- lunar_csv
+  } else if (file.exists(lunar_xlsx)) {
+    message("Lunar covariates absent from ", input_file,
+            "; merging from ", lunar_xlsx)
+    lux_df   <- readxl::read_excel(lunar_xlsx, sheet = "illumination_lux")
+    phase_df <- readxl::read_excel(lunar_xlsx, sheet = "moonPhase_fraction")
+    lunar_tbl <- dplyr::full_join(lux_df, phase_df, by = "site")
+    lunar_source <- lunar_xlsx
+  } else {
+    stop("No lux/phase in ", input_file,
+         " and no lunar output at:\n  ", lunar_csv, "\n  ", lunar_xlsx,
+         "\nRun 01_calculate_lunar_variables.R first.")
+  }
+
+  site_col <- intersect(c("site", "Site", "sitio", "Sitio",
+                          "quadrat", "cuadrat", "cuadrante"),
+                        names(data))[1]
+  if (is.na(site_col)) {
+    stop("Site column not found in ", input_file,
+         " (expected 'site' or 'sitio'). Needed to merge lunar covariates.")
+  }
+
+  key_data  <- trimws(as.character(data[[site_col]]))
+  key_lunar <- trimws(as.character(lunar_tbl$site))
+
+  if (length(intersect(key_data, key_lunar)) == 0) {
+    num_data  <- suppressWarnings(as.integer(gsub("[^0-9]", "", key_data)))
+    num_lunar <- suppressWarnings(as.integer(gsub("[^0-9]", "", key_lunar)))
+    if (sum(!is.na(num_data)) > 0 && sum(!is.na(num_lunar)) > 0) {
+      warning("Site identifiers differ in format; matching on numeric suffix.")
+      key_data <- as.character(num_data); key_lunar <- as.character(num_lunar)
+    } else {
+      stop("Site identifiers do not match between main and lunar data.")
+    }
+  }
+
+  cols_keep <- c("site",
+                 if (!has_lux)   grep("^lux[0-9]+$",   names(lunar_tbl), value = TRUE),
+                 if (!has_phase) grep("^phase[0-9]+$", names(lunar_tbl), value = TRUE))
+  lunar_use <- lunar_tbl[, cols_keep, drop = FALSE]
+  lunar_use$site <- key_lunar
+
+  data$.merge_site <- key_data
+  data <- data %>%
+    left_join(lunar_use %>% rename(.merge_site = site), by = ".merge_site") %>%
+    select(-.merge_site)
+}
+
+# -----------------------------------------------------------------------------
+# 6c. DATA-QUALITY VALIDATION
+# -----------------------------------------------------------------------------
 oc_cols    <- find_cols("oc",    data)
-if (length(oc_cols) == 0) stop("No detection history columns (oc1..ocN).")
 temp_cols  <- find_cols("temp",  data)
 hum_cols   <- find_cols("hum",   data)
 lux_cols   <- find_cols("lux",   data)
 phase_cols <- find_cols("phase", data)
 ah_cols    <- find_cols("ah",    data)
 
-# Compute absolute humidity if absent. This is the covariate used in the
-# models, because it is independent of temperature.
-if (length(ah_cols) == 0 &&
-    length(temp_cols) > 0 && length(hum_cols) > 0) {
+if (length(oc_cols) == 0) stop("No detection history columns (oc1..ocN).")
+
+# Detection history must be 0/1/NA. Values > 1 are usually copy-paste errors
+# (e.g. site numbers pasted into oc1).
+oc_matrix_all <- get_mat(data, oc_cols)
+bad_oc <- which(!is.na(oc_matrix_all) & !(oc_matrix_all %in% c(0, 1)), arr.ind = TRUE)
+if (nrow(bad_oc) > 0) {
+  examples <- paste0("  species=", data[[species_col]][bad_oc[1, 1]],
+                     ", site_col=", if (exists("site_col")) data[[site_col]][bad_oc[1, 1]] else NA,
+                     ", occasion=", oc_cols[bad_oc[1, 2]],
+                     ", value=", oc_matrix_all[bad_oc[1, 1], bad_oc[1, 2]])
+  msg <- paste0("Detection history must be 0, 1 or NA. Found ",
+                nrow(bad_oc), " cell(s) with values outside {0, 1}. ",
+                "First example: ", examples,
+                ". This is usually a copy-paste error (e.g. site numbers ",
+                "in oc1). Fix the input file before continuing.")
+  if (allow_dirty_data) warning(msg) else stop(msg)
+}
+
+# Lunar column counts must match oc column count.
+if (length(lux_cols) > 0 && length(lux_cols) != length(oc_cols)) {
+  stop("Number of lux columns (", length(lux_cols),
+       ") does not match oc columns (", length(oc_cols), ").")
+}
+if (length(phase_cols) > 0 && length(phase_cols) != length(oc_cols)) {
+  stop("Number of phase columns (", length(phase_cols),
+       ") does not match oc columns (", length(oc_cols), ").")
+}
+
+# Compute absolute humidity if absent
+if (length(ah_cols) == 0 && length(temp_cols) > 0 && length(hum_cols) > 0) {
   suffixes <- sub("^temp", "", temp_cols)
   for (s in suffixes) {
-    tc <- paste0("temp", s)
-    hc <- paste0("hum",  s)
-    ac <- paste0("ah",   s)
+    tc <- paste0("temp", s); hc <- paste0("hum", s); ac <- paste0("ah", s)
     if (tc %in% names(data) && hc %in% names(data)) {
-      data[[ac]] <- calc_ah(
-        as.numeric(gsub(",", ".", data[[tc]])),
-        as.numeric(gsub(",", ".", data[[hc]]))
-      )
+      data[[ac]] <- calc_ah(as.numeric(gsub(",", ".", data[[tc]])),
+                            as.numeric(gsub(",", ".", data[[hc]])))
     }
   }
   ah_cols <- find_cols("ah", data)
 }
 
-# Convert all covariates to numeric (handle comma decimals)
+# Convert to numeric
 for (cv in occ_covs_all) data[[cv]] <- as.numeric(gsub(",", ".", data[[cv]]))
 for (pf in c("oc", "temp", "hum", "lux", "phase", "ah")) {
   cols <- find_cols(pf, data)
   for (cc in cols) data[[cc]] <- as.numeric(gsub(",", ".", data[[cc]]))
 }
 
-# Species present in the dataset (keep the order defined above)
+# NA check: detection covariates must not have NA where oc is non-NA.
+y_all <- get_mat(data, oc_cols)
+for (pf in c("ah", "lux", "temp", "phase")) {
+  cols <- find_cols(pf, data)
+  if (length(cols) == 0) next
+  m <- get_mat(data, cols)
+  if (ncol(m) != ncol(y_all)) next
+  bad <- which(!is.na(y_all) & is.na(m), arr.ind = TRUE)
+  if (nrow(bad) > 0) {
+    ex <- paste0("  species=", data[[species_col]][bad[1, 1]],
+                 ", row=", bad[1, 1],
+                 ", covariate=", cols[bad[1, 2]])
+    msg <- paste0("NA in detection covariate '", pf, "' for ",
+                  nrow(bad), " cell(s) where detection history is non-NA. ",
+                  "First example: ", ex,
+                  ". unmarked cannot fit models with NA in observed ",
+                  "covariates. Clean or impute before continuing.")
+    if (allow_dirty_data) warning(msg) else stop(msg)
+  }
+}
+
+# Species order, labels, colours
 species_present <- unique(data[[species_col]])
 species_order <- c(intersect(species_order_default, species_present),
                    setdiff(species_present, species_order_default))
@@ -679,9 +595,6 @@ names(species_colors) <- species_order
 # -----------------------------------------------------------------------------
 # 7. GOF CACHE
 # -----------------------------------------------------------------------------
-# parboot is the slowest step. Results are cached by species, formula and
-# nsim. To force recomputation, set use_gof_cache = FALSE or delete
-# output/occupancy_analysis/gof_cache.rds.
 gof_cache_file <- file.path(output_dir, "gof_cache.rds")
 gof_cache <- if (use_gof_cache && file.exists(gof_cache_file)) {
   readRDS(gof_cache_file)
@@ -690,7 +603,7 @@ gof_cache <- if (use_gof_cache && file.exists(gof_cache_file)) {
 }
 
 # -----------------------------------------------------------------------------
-# 8. MAIN LOOP: COLLINEARITY, MODEL SELECTION, GOF, RELATIVE IMPORTANCE
+# 8. MAIN LOOP
 # -----------------------------------------------------------------------------
 results_all <- list()
 
@@ -708,9 +621,6 @@ for (sp in species_order) {
     phase = if (length(phase_cols) > 0) get_mat(sp_data, phase_cols) else NULL
   )
 
-  # Collinearity filter: |r| > cor_threshold triggers dropping the simpler
-  # covariate (temp or phase) in favour of the more integrated one (ah or
-  # lux). ah and lux are always retained if present.
   df_vif <- data.frame(
     ah    = if (!is.null(det_raw$ah))    as.vector(det_raw$ah)    else NA,
     temp  = if (!is.null(det_raw$temp))  as.vector(det_raw$temp)  else NA,
@@ -742,11 +652,7 @@ for (sp in species_order) {
   if (keep_phase) det_covs <- c(det_covs, "phase")
   det_covs <- unique(det_covs)
 
-  # Scale detection covariates to mean 0, SD 1 for numerical stability; keep
-  # original means and SDs for back-transformation of predictions.
-  det_scaled <- list()
-  det_stats  <- list()
-  raw_vals   <- list()
+  det_scaled <- list(); det_stats <- list(); raw_vals <- list()
   for (cv in det_covs) {
     m   <- det_raw[[cv]]
     mu  <- mean(m, na.rm = TRUE)
@@ -757,9 +663,7 @@ for (sp in species_order) {
     raw_vals[[cv]]   <- as.numeric(m)
   }
 
-  # Scale site covariates similarly
-  occ_scaled <- list()
-  occ_stats  <- list()
+  occ_scaled <- list(); occ_stats <- list()
   for (cv in occ_covs_all) {
     v   <- as.numeric(sp_data[[cv]])
     mu  <- mean(v, na.rm = TRUE)
@@ -777,11 +681,9 @@ for (sp in species_order) {
 
   sel <- fit_models(umf, names(det_scaled), names(site_scaled_df))
   if (is.null(sel)) {
-    message("  No models fitted for ", sp)
-    next
+    message("  No models fitted for ", sp); next
   }
 
-  # GOF for all top-ranked models (delta AIC <= 2)
   top_df <- sel$results %>% filter(delta_AIC <= 2)
   top_df$gof_obs_chisq <- NA_real_
   top_df$gof_c_hat     <- NA_real_
@@ -808,9 +710,6 @@ for (sp in species_order) {
   }
   saveRDS(gof_cache, gof_cache_file)
 
-  # Interpretability decision after GOF: the best-supported model must pass
-  # both criteria (c-hat < 3 and p > 0.05). If it does not, the species is
-  # not interpreted; its records are reported as raw encounters only.
   best_row <- top_df[1, ]
   interpretable <- !is.na(best_row$gof_c_hat) &&
                    best_row$gof_c_hat < 3 &&
@@ -819,27 +718,17 @@ for (sp in species_order) {
 
   imp <- calc_importance(sel, names(det_scaled), names(site_scaled_df))
 
-  stats_combined <- c(det_stats, occ_stats)
-
   results_all[[sp]] <- list(
-    species         = sp,
-    species_label   = species_labels[sp],
-    umf             = umf,
-    det_vars        = names(det_scaled),
-    occ_vars        = names(site_scaled_df),
-    stats           = stats_combined,
-    raw_vals        = raw_vals,
-    selection       = sel,
-    top_df          = top_df,
-    best_row        = best_row,
-    interpretable   = interpretable,
-    importance      = imp,
-    collinearity    = data.frame(
-      species_code  = sp,
-      cor_temp_ah   = cor_temp_ah,
-      cor_phase_lux = cor_phase_lux,
-      keep_temp     = keep_temp,
-      keep_phase    = keep_phase,
+    species = sp, species_label = species_labels[sp],
+    umf = umf,
+    det_vars = names(det_scaled), occ_vars = names(site_scaled_df),
+    stats = c(det_stats, occ_stats), raw_vals = raw_vals,
+    selection = sel, top_df = top_df, best_row = best_row,
+    interpretable = interpretable, importance = imp,
+    collinearity = data.frame(
+      species_code = sp,
+      cor_temp_ah = cor_temp_ah, cor_phase_lux = cor_phase_lux,
+      keep_temp = keep_temp, keep_phase = keep_phase,
       stringsAsFactors = FALSE
     )
   )
@@ -848,18 +737,13 @@ for (sp in species_order) {
 # -----------------------------------------------------------------------------
 # 9. RESPONSE CURVES
 # -----------------------------------------------------------------------------
-# Only the estimable component is plotted: if the best model is psi(.) no
-# occupancy curve is generated; if p(.) no detection curve is generated.
-# Curves come from the top-ranked model (and, for completeness, the model
-# that contains the covariate if the top model does not).
-curves_all     <- list()
-key_values_list <- list()
+curves_all <- list(); key_values_list <- list()
 
 for (sp in names(results_all)) {
   res <- results_all[[sp]]
   if (!isTRUE(res$interpretable)) next
 
-  bf    <- res$best_row$formula
+  bf <- res$best_row$formula
   parts <- parse_formula_parts(bf)
 
   det_covs_model <- res$det_vars[vapply(res$det_vars,
@@ -870,7 +754,7 @@ for (sp in names(results_all)) {
                                         logical(1))]
 
   for (cv in det_covs_model) {
-    raw    <- res$raw_vals[[cv]]
+    raw <- res$raw_vals[[cv]]
     x_grid <- seq(min(raw, na.rm = TRUE), max(raw, na.rm = TRUE),
                   length.out = 100)
     df <- predict_curve(sp, cv, res$selection$models[[bf]], res$best_row, 1,
@@ -878,7 +762,6 @@ for (sp in names(results_all)) {
     df$species_label <- res$species_label
     curves_all[[paste(sp, "det", cv, sep = "_")]] <- df
 
-    # Key values: quantiles for ah, a fixed grid for lux (0, 0.05, 0.10, max)
     x_key <- if (cv == "lux") {
       sort(unique(pmin(pmax(c(0, 0.05, 0.10,
                               min(raw, na.rm = TRUE),
@@ -895,7 +778,7 @@ for (sp in names(results_all)) {
   }
 
   for (cv in occ_covs_model) {
-    raw    <- res$raw_vals[[cv]]
+    raw <- res$raw_vals[[cv]]
     x_grid <- seq(min(raw, na.rm = TRUE), max(raw, na.rm = TRUE),
                   length.out = 100)
     df <- predict_curve(sp, cv, res$selection$models[[bf]], res$best_row, 1,
@@ -924,16 +807,11 @@ eligibility_df <- bind_rows(lapply(species_order, function(sp) {
   res <- results_all[[sp]]
   if (is.null(res)) {
     return(data.frame(
-      species_code      = sp,
-      species_label     = species_labels[sp],
-      best_formula      = NA_character_,
-      best_formula_nice = NA_character_,
-      best_AIC          = NA_real_,
-      best_c_hat        = NA_real_,
-      best_gof_p        = NA_real_,
-      interpretable     = FALSE,
-      reason            = "No models fitted",
-      stringsAsFactors  = FALSE
+      species_code = sp, species_label = species_labels[sp],
+      best_formula = NA_character_, best_formula_nice = NA_character_,
+      best_AIC = NA_real_, best_c_hat = NA_real_, best_gof_p = NA_real_,
+      interpretable = FALSE, reason = "No models fitted",
+      stringsAsFactors = FALSE
     ))
   }
   br <- res$best_row
@@ -943,16 +821,12 @@ eligibility_df <- bind_rows(lapply(species_order, function(sp) {
     "Failed GOF (bootstrap p <= 0.05 or c-hat >= 3); best model not interpreted"
   }
   data.frame(
-    species_code      = sp,
-    species_label     = res$species_label,
-    best_formula      = br$formula,
+    species_code = sp, species_label = res$species_label,
+    best_formula = br$formula,
     best_formula_nice = parse_formula_nice(br$formula),
-    best_AIC          = br$AIC,
-    best_c_hat        = br$gof_c_hat,
-    best_gof_p        = br$gof_p,
-    interpretable     = res$interpretable,
-    reason            = reason,
-    stringsAsFactors  = FALSE
+    best_AIC = br$AIC, best_c_hat = br$gof_c_hat, best_gof_p = br$gof_p,
+    interpretable = res$interpretable, reason = reason,
+    stringsAsFactors = FALSE
   )
 }))
 
@@ -975,15 +849,12 @@ table1_df <- bind_rows(lapply(names(results_all), function(sp) {
   top <- res$top_df
   top$CumW_top <- cumsum(top$weight)
   data.frame(
-    Species     = c(res$species_label, rep("", nrow(top) - 1)),
+    Species = c(res$species_label, rep("", nrow(top) - 1)),
     Best_models = vapply(top$formula, parse_formula_nice, character(1)),
-    k           = top$k,
-    AIC         = round(top$AIC, 3),
-    delta_AIC   = round(top$delta_AIC, 3),
-    W           = round(top$weight, 3),
-    CumW        = round(top$CumW_top, 3),
-    c_hat       = round(top$gof_c_hat, 3),
-    GOF_p       = round(top$gof_p, 3),
+    k = top$k, AIC = round(top$AIC, 3),
+    delta_AIC = round(top$delta_AIC, 3), W = round(top$weight, 3),
+    CumW = round(top$CumW_top, 3),
+    c_hat = round(top$gof_c_hat, 3), GOF_p = round(top$gof_p, 3),
     stringsAsFactors = FALSE
   )
 }))
@@ -1012,10 +883,7 @@ interpretable_species <- species_order[vapply(species_order, function(sp) {
   !is.null(res) && isTRUE(res$interpretable)
 }, logical(1))]
 
-# Combined Figure 2: one panel per occupancy curve, then one panel per
-# detection covariate (overlaid across species).
-panel_list <- list()
-letter_idx <- 1
+panel_list <- list(); letter_idx <- 1
 
 for (sp in interpretable_species) {
   df_occ <- curves_df %>% filter(species_code == sp, response == "Occupancy")
@@ -1025,10 +893,8 @@ for (sp in interpretable_species) {
     title  <- paste0("(", letter, ") ", var_labels[cv])
     p <- plot_curve_single(
       df_occ %>% filter(covariate == cv),
-      title = title,
-      xlab  = var_labels[cv],
-      ylab  = "Occupancy probability",
-      color = species_colors[sp]
+      title = title, xlab = var_labels[cv],
+      ylab = "Occupancy probability", color = species_colors[sp]
     )
     panel_list[[paste("occ", sp, cv, sep = "_")]] <- p
     save_plot(p, paste("occupancy", sp, cv, sep = "_"), 6, 5, fig_dir)
@@ -1046,11 +912,9 @@ for (cv in det_covs_plot) {
   letter <- letters[letter_idx]
   title  <- paste0("(", letter, ") ", var_labels[cv])
   p <- plot_detection_overlay(
-    df_cov, title = title,
-    xlab = var_labels[cv], ylab = "Detection probability",
+    df_cov, title = title, xlab = var_labels[cv], ylab = "Detection probability",
     species_order = interpretable_species,
-    species_labels = species_labels,
-    species_colors = species_colors
+    species_labels = species_labels, species_colors = species_colors
   )
   panel_list[[paste("det", cv, sep = "_")]] <- p
   save_plot(p, paste("detection", cv, sep = "_"), 6, 5, fig_dir)
@@ -1061,20 +925,19 @@ if (length(panel_list) > 0) {
   ncol <- if (length(panel_list) >= 4) 2 else 1
   combined <- patchwork::wrap_plots(panel_list, ncol = ncol)
   save_plot(combined, "Figure2_occupancy_detection",
-            width  = if (ncol == 2) 10 else 6,
+            width = if (ncol == 2) 10 else 6,
             height = if (length(panel_list) > 2) 8 else 4,
             fig_dir = fig_dir)
 }
 
-# Relative importance figure
 var_order_plot <- intersect(var_order_default,
                             unique(importance_all$covariate[
                               importance_all$interpretable]))
 if (length(interpretable_species) > 0 && length(var_order_plot) > 0) {
   p_imp <- plot_importance_grouped(
     importance_all %>% filter(interpretable),
-    species_plot   = interpretable_species,
-    var_order      = var_order_plot,
+    species_plot = interpretable_species,
+    var_order = var_order_plot,
     species_labels = species_labels,
     species_colors = species_colors
   )
@@ -1091,15 +954,15 @@ add_sheet <- function(wb, name, df) {
   if (nrow(df) > 0) writeData(wb, name, df)
 }
 
-add_sheet(wb, "Species_Eligibility",     eligibility_df)
-add_sheet(wb, "Excluded_Species",        excluded_df)
-add_sheet(wb, "Collinearity_Summary",    collinearity_df)
-add_sheet(wb, "GOF_All_Top_Models",      gof_all)
-add_sheet(wb, "Table1_Top_Models",       table1_df)
-add_sheet(wb, "Relative_Importance",     importance_all)
-add_sheet(wb, "Curve_Data",              curves_df)
-add_sheet(wb, "Curve_Key_Values",        key_values_df)
-add_sheet(wb, "Curve_Model_Provenance",  provenance_df)
+add_sheet(wb, "Species_Eligibility",    eligibility_df)
+add_sheet(wb, "Excluded_Species",       excluded_df)
+add_sheet(wb, "Collinearity_Summary",   collinearity_df)
+add_sheet(wb, "GOF_All_Top_Models",     gof_all)
+add_sheet(wb, "Table1_Top_Models",      table1_df)
+add_sheet(wb, "Relative_Importance",    importance_all)
+add_sheet(wb, "Curve_Data",             curves_df)
+add_sheet(wb, "Curve_Key_Values",       key_values_df)
+add_sheet(wb, "Curve_Model_Provenance", provenance_df)
 
 for (sp in species_order) {
   res <- results_all[[sp]]
@@ -1110,8 +973,9 @@ for (sp in species_order) {
 }
 
 session_df <- data.frame(
-  item  = c("date", "R_version", "unmarked_version", "nsim_gof",
-            "cor_threshold", "interpretability_rule", "input_file"),
+  item = c("date", "R_version", "unmarked_version", "nsim_gof",
+           "cor_threshold", "interpretability_rule", "input_file",
+           "lunar_source"),
   value = c(
     as.character(Sys.time()),
     R.version.string,
@@ -1119,7 +983,8 @@ session_df <- data.frame(
     as.character(nsim_gof),
     as.character(cor_threshold),
     "Best model interpreted if bootstrap p > 0.05 and c-hat < 3",
-    input_file
+    input_file,
+    lunar_source
   ),
   stringsAsFactors = FALSE
 )
@@ -1136,5 +1001,6 @@ write.csv(curves_df,     file.path(tab_dir, "Curve_Data.csv"),
           row.names = FALSE, na = "")
 
 message("Analysis complete.")
+message("Lunar covariates source: ", lunar_source)
 message("Figures: ", normalizePath(fig_dir))
 message("Tables:  ", normalizePath(tab_dir))
