@@ -1,0 +1,208 @@
+# =============================================================================
+# 01_calculate_lunar_variables.R
+# =============================================================================
+#
+# PURPOSE
+# -------
+# Compute two complementary lunar covariates for each site and survey occasion:
+#
+#   1. Illuminance intensity (lux): the light reaching the forest floor at the
+#      start of each survey, integrating the illuminated fraction of the lunar
+#      disk, lunar altitude, Earth-Moon distance and atmospheric extinction.
+#
+#   2. Moon phase (fraction of the visible disk illuminated): a simpler,
+#      geometry-only metric retained for diagnostics and for comparison with
+#      studies that report phase rather than illuminance.
+#
+# Both metrics are computed with the moonlit package (Smielak 2023), which
+# implements a physically grounded model of moonlight intensity. In the
+# occupancy analysis, illuminance (lux) is used as the detection covariate
+# because moon phase and illuminance are strongly collinear (|r| > 0.7) and
+# illuminance is the quantity directly experienced by calling frogs.
+#
+# INPUT
+# -----
+#   data/sites_dates.csv
+#
+#   Required columns (one row per site x occasion):
+#     site      character  site identifier
+#     lat       numeric    latitude in decimal degrees
+#     lon       numeric    longitude in decimal degrees
+#     elev      numeric    elevation in metres above sea level
+#     occasion  integer    survey occasion number (1..N)
+#     date      character  survey date in YYYY-MM-DD format
+#
+# OUTPUT
+# ------
+#   output/lunar_variables/
+#     lunar_long.csv          long format: site, occasion, date, lux, moon_phase
+#     lunar_lux_wide.csv      wide format: columns lux1..luxN (one per occasion)
+#     lunar_phase_wide.csv    wide format: columns phase1..phaseN
+#     lunar_variables.xlsx    same tables plus a metadata sheet
+#
+# HOW TO RUN
+# ----------
+#   From the repository root:
+#     Rscript 01_calculate_lunar_variables.R
+#   Or source it in RStudio with the repository root as working directory.
+#
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 0. GLOBAL OPTIONS
+# -----------------------------------------------------------------------------
+options(stringsAsFactors = FALSE)
+
+# -----------------------------------------------------------------------------
+# USER CONFIGURATION
+# -----------------------------------------------------------------------------
+# All paths are relative to the repository root. Change only if your
+# repository layout differs.
+input_file      <- file.path("data", "sites_dates.csv")
+output_dir      <- file.path("output", "lunar_variables")
+
+# Local time at which each survey started. Occupancy models use a single
+# survey-level covariate per occasion, so a fixed start time is used.
+fixed_hour      <- "20:00:00"
+time_zone       <- "America/Costa_Rica"
+
+# Atmospheric extinction coefficient for a lower montane cloud forest
+# (~1700 m asl). The default (0.16) follows the moonlit documentation
+# for elevations of ~1700 m.
+extinction_coef <- 0.16
+# -----------------------------------------------------------------------------
+
+# -----------------------------------------------------------------------------
+# 1. LOAD REQUIRED PACKAGES
+# -----------------------------------------------------------------------------
+# Packages are installed only if absent, so the script runs end-to-end on a
+# fresh machine.
+pkgs <- c("dplyr", "tidyr", "readr", "openxlsx")
+for (p in pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+  library(p, character.only = TRUE)
+}
+
+# moonlit is hosted on GitHub rather than CRAN
+if (!requireNamespace("moonlit", quietly = TRUE)) {
+  if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes")
+  remotes::install_github("msmielak/moonlit")
+}
+library(moonlit)
+
+# -----------------------------------------------------------------------------
+# 2. CREATE OUTPUT DIRECTORY
+# -----------------------------------------------------------------------------
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# -----------------------------------------------------------------------------
+# 3. READ AND VALIDATE INPUT
+# -----------------------------------------------------------------------------
+# The input must contain one row per site x occasion. Missing dates (e.g. a
+# survey not conducted at a site) are dropped before computation.
+if (!file.exists(input_file)) {
+  stop("Input file not found: ", input_file,
+       "\nCreate a CSV with columns: site, lat, lon, elev, occasion, date")
+}
+
+sites_dates <- readr::read_csv(input_file, show_col_types = FALSE)
+
+required_cols <- c("site", "lat", "lon", "elev", "occasion", "date")
+missing_cols <- setdiff(required_cols, names(sites_dates))
+if (length(missing_cols) > 0) {
+  stop("Missing columns in input file: ", paste(missing_cols, collapse = ", "))
+}
+
+sites_dates <- sites_dates %>%
+  mutate(
+    date     = as.Date(date),
+    occasion = as.integer(occasion),
+    lat      = as.numeric(lat),
+    lon      = as.numeric(lon),
+    elev     = as.numeric(elev)
+  ) %>%
+  filter(!is.na(date))   # drop site x occasion combinations with no survey
+
+# -----------------------------------------------------------------------------
+# 4. COMPUTE LUNAR VARIABLES
+# -----------------------------------------------------------------------------
+# calculateMoonlightIntensity() returns a one-row data frame per call with
+# columns for illumination intensity and moon phase. We wrap the call in a
+# list-column, unnest it, and keep only the two covariates used downstream.
+#
+# Note: the function expects a POSIXct datetime with the correct time zone.
+# Using local time (America/Costa_Rica) ensures that lunar altitude and
+# extinction are computed at the actual start of the survey.
+lunar_long <- sites_dates %>%
+  mutate(
+    datetime = as.POSIXct(paste(date, fixed_hour),
+                          format = "%Y-%m-%d %H:%M:%S",
+                          tz = time_zone)
+  ) %>%
+  rowwise() %>%
+  mutate(
+    lunar = list(as.data.frame(
+      calculateMoonlightIntensity(
+        lat  = lat,
+        lon  = lon,
+        date = datetime,
+        e    = extinction_coef
+      )
+    ))
+  ) %>%
+  ungroup() %>%
+  tidyr::unnest(cols = lunar, names_sep = "_")
+
+# Identify the output columns robustly, in case moonlit changes their names.
+illum_col <- grep("illumination", names(lunar_long), value = TRUE)[1]
+phase_col <- grep("moonPhase",    names(lunar_long), value = TRUE)[1]
+if (is.na(illum_col) || is.na(phase_col)) {
+  stop("Could not identify lunar output columns from moonlit.")
+}
+
+lunar_long <- lunar_long %>%
+  rename(lux = all_of(illum_col), moon_phase = all_of(phase_col)) %>%
+  select(site, occasion, date, lux, moon_phase)
+
+# -----------------------------------------------------------------------------
+# 5. RESHAPE TO WIDE FORMAT (ONE COLUMN PER OCCASION)
+# -----------------------------------------------------------------------------
+# Occupancy models expect one column per occasion for each detection covariate
+# (lux1, lux2, ...). The wide tables can be merged directly into the survey
+# dataset by the site identifier.
+lux_wide <- lunar_long %>%
+  mutate(occasion = paste0("lux", occasion)) %>%
+  select(site, occasion, lux) %>%
+  pivot_wider(names_from = occasion, values_from = lux)
+
+phase_wide <- lunar_long %>%
+  mutate(occasion = paste0("phase", occasion)) %>%
+  select(site, occasion, moon_phase) %>%
+  pivot_wider(names_from = occasion, values_from = moon_phase)
+
+# -----------------------------------------------------------------------------
+# 6. EXPORT
+# -----------------------------------------------------------------------------
+write_csv(lunar_long, file.path(output_dir, "lunar_long.csv"))
+write_csv(lux_wide,   file.path(output_dir, "lunar_lux_wide.csv"))
+write_csv(phase_wide, file.path(output_dir, "lunar_phase_wide.csv"))
+
+wb <- createWorkbook()
+addWorksheet(wb, "lunar_long");  writeData(wb, "lunar_long", lunar_long)
+addWorksheet(wb, "lux_wide");    writeData(wb, "lux_wide",   lux_wide)
+addWorksheet(wb, "phase_wide");  writeData(wb, "phase_wide", phase_wide)
+
+# Metadata sheet so that the provenance of the lunar variables is recorded.
+meta <- data.frame(
+  parameter = c("fixed_hour", "time_zone", "extinction_coef",
+                "input_file", "generated"),
+  value = c(fixed_hour, time_zone, extinction_coef,
+            input_file, as.character(Sys.time())),
+  stringsAsFactors = FALSE
+)
+addWorksheet(wb, "metadata"); writeData(wb, "metadata", meta)
+
+saveWorkbook(wb, file.path(output_dir, "lunar_variables.xlsx"),
+             overwrite = TRUE)
+
+message("Lunar variables written to: ", normalizePath(output_dir))
