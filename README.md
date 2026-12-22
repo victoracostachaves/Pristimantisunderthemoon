@@ -1,4 +1,4 @@
-Code and data for: Acosta-Chaves VJ, Araya-Yannarella F, Spínola-Parallada RM, Bolaños F, Chaves G. Lunar illumination and habitat structure shape detectability and occupancy in a Neotropical cloud forest frog community (submitted to Evolutionary Ecology).
+Code and data for: Acosta-Chaves VJ, Araya-Yannarella F, Spínola-Parallada RM, Bolaños F, Chaves G. Moonlight and forest structure shape detectability and occupancy of elusive Costa Rican cloud forest frogs (submitted to Evolutionary Ecology).
 
 Single-season occupancy models (unmarked) for Pristimantis cruentus, P. caryophyllaceus, Diasporus diastema and Isthmohyla zeteki at Río Macho Biological Station, Costa Rica (14 quadrats, 11 monthly sessions, Jan 2012–Jan 2013), with lunar illuminance predicted using moonlit (Śmielak 2023).
 
